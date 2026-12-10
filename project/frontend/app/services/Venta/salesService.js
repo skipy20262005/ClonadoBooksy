@@ -34,3 +34,8 @@ export async function softDeleteVenta(codigoDeCompra) {
 export async function eliminarVenta(codigoDeCompra) {
   await api.delete(`/ventas/${codigoDeCompra}/hard`);
 }
+export function calcularTotalVentas(ventas) {
+  let total = 0;
+  for (const v of ventas) total += v.MontoTotal;
+  return total;
+}
