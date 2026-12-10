@@ -180,10 +180,9 @@ jobs:
 
     steps:
       - name: Notificar a Codacy el cierre de reportes parciales del commit
-        uses: codacy/codacy-coverage-reporter-action@v1
-        with:
-          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
-          final: true
+        env:
+          CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
+        run: bash <(curl -Ls https://coverage.codacy.com/get.sh) final
 
       - name: Publicar resumen de auditoría en GitHub Step Summary
         run: |
