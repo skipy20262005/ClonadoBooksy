@@ -1,0 +1,195 @@
+name: SQA Continuous Integration & Coverage Gate (Booksy UCAB - T7)
+
+on:
+  push:
+    branches: [ main, develop ]
+  pull_request:
+    branches: [ main, develop ]
+
+env:
+  DOTNET_VERSION: '9.0.x'
+  NODE_VERSION: '20.x'
+  COVERAGE_THRESHOLD: 70.0
+  # Rutas estándar del repositorio ClonadoBooksy
+  BACKEND_DIR: 'project/backend'
+  BACKEND_TESTS_DIR: 'project/BooksyUcab.Tests'
+  FRONTEND_DIR: 'project/frontend'
+
+jobs:
+  # ============================================================================
+  # JOB 1: AUDITORÍA DINÁMICA Y COBERTURA DEL BACKEND (.NET 9 + xUnit)
+  # ============================================================================
+  backend-sqa-audit:
+    name: Backend .NET 9 Build, xUnit & Coverage Gate (>=70%)
+    runs-on: ubuntu-latest
+    outputs:
+      backend_coverage: ${{ steps.parse-backend-cov.outputs.line_rate }}
+
+    steps:
+      - name: Checkout del código fuente
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Configurar SDK .NET 9
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: ${{ env.DOTNET_VERSION }}
+
+      - name: Restaurar dependencias NuGet
+        run: dotnet restore "${{ env.BACKEND_TESTS_DIR }}"
+
+      - name: Compilar solución (.NET 9 Release)
+        run: dotnet build "${{ env.BACKEND_TESTS_DIR }}" --configuration Release --no-restore
+
+      - name: Ejecutar pruebas unitarias xUnit y recolectar cobertura (XPlat)
+        run: |
+          dotnet test "${{ env.BACKEND_TESTS_DIR }}" \
+            --configuration Release \
+            --no-build \
+            --verbosity normal \
+            --collect:"XPlat Code Coverage" \
+            --results-directory ./TestResults/backend \
+            -- DataCollectionRunSettings.DataCollectors.DataCollector.Configuration.Format=cobertura,opencover
+
+      - name: Instalar ReportGenerator para consolidar métricas XML/Cobertura
+        run: dotnet tool install -g dotnet-reportgenerator-globaltool
+
+      - name: Consolidar reporte Cobertura XML y extraer porcentaje de líneas (M15)
+        id: parse-backend-cov
+        run: |
+          reportgenerator \
+            -reports:"./TestResults/backend/**/coverage.cobertura.xml" \
+            -targetdir:"./TestResults/backend/merged" \
+            -reporttypes:"Cobertura;TextSummary"
+
+          cat ./TestResults/backend/merged/Summary.txt
+
+          LINE_COV=$(grep -oP 'Line coverage:\s*\K[0-9]+(\.[0-9]+)?' ./TestResults/backend/merged/Summary.txt || echo "0")
+          echo "Cobertura de Backend detectada: ${LINE_COV}%"
+          echo "line_rate=${LINE_COV}" >> $GITHUB_OUTPUT
+
+      - name: Quality Gate - Verificar umbral de cobertura Backend >= 70% (C03 / M15)
+        run: |
+          COV="${{ steps.parse-backend-cov.outputs.line_rate }}"
+          THRESHOLD="${{ env.COVERAGE_THRESHOLD }}"
+          awk -v cov="$COV" -v thresh="$THRESHOLD" 'BEGIN {
+            if (cov < thresh) {
+              printf "❌ FALLO DE CALIDAD (C03/M15): Cobertura Backend (%.2f%%) inferior al umbral exigido (%.2f%%).\n", cov, thresh;
+              exit 1;
+            } else {
+              printf "✅ APROBADO (C03/M15): Cobertura Backend (%.2f%%) cumple el umbral (>= %.2f%%).\n", cov, thresh;
+            }
+          }'
+
+      - name: Enviar reporte de cobertura Backend (.NET) a Codacy (Partial Coverage)
+        uses: codacy/codacy-coverage-reporter-action@v1
+        with:
+          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          coverage-reports: ./TestResults/backend/merged/Cobertura.xml
+          language: csharp
+          partial: true
+
+      - name: Archivar artefactos de cobertura Backend para auditoría (ISO 15289)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: backend-coverage-report
+          path: ./TestResults/backend/merged/
+
+  # ============================================================================
+  # JOB 2: AUDITORÍA DINÁMICA Y COBERTURA DEL FRONTEND (Vue 3 + Jest)
+  # ============================================================================
+  frontend-sqa-audit:
+    name: Frontend Vue 3 Build, Jest & Coverage Gate (>=70%)
+    runs-on: ubuntu-latest
+    outputs:
+      frontend_coverage: ${{ steps.parse-frontend-cov.outputs.line_rate }}
+
+    steps:
+      - name: Checkout del código fuente
+        uses: actions/checkout@v4
+
+      - name: Configurar Node.js 20
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: 'npm'
+          cache-dependency-path: '${{ env.FRONTEND_DIR }}/package-lock.json'
+
+      - name: Instalar dependencias de Frontend
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm ci
+
+      - name: Verificar compilación de producción (Vite / Vue 3)
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: npm run build
+
+      - name: Ejecutar pruebas unitarias Jest con cobertura (LCOV + JSON Summary)
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: |
+          npx jest --ci --coverage \
+            --coverageReporters="lcov" \
+            --coverageReporters="json-summary" \
+            --coverageDirectory="./coverage"
+
+      - name: Extraer porcentaje de cobertura Frontend y validar umbral >= 70%
+        id: parse-frontend-cov
+        working-directory: ${{ env.FRONTEND_DIR }}
+        run: |
+          LINE_COV=$(node -e "
+            const fs = require('fs');
+            const summary = JSON.parse(fs.readFileSync('./coverage/coverage-summary.json', 'utf8'));
+            console.log(summary.total.lines.pct);
+          ")
+          echo "Cobertura de Frontend detectada: ${LINE_COV}%"
+          echo "line_rate=${LINE_COV}" >> $GITHUB_OUTPUT
+
+          THRESHOLD="${{ env.COVERAGE_THRESHOLD }}"
+          awk -v cov="$LINE_COV" -v thresh="$THRESHOLD" 'BEGIN {
+            if (cov < thresh) {
+              printf "❌ FALLO DE CALIDAD (C03/M15): Cobertura Frontend (%.2f%%) inferior al umbral exigido (%.2f%%).\n", cov, thresh;
+              exit 1;
+            } else {
+              printf "✅ APROBADO (C03/M15): Cobertura Frontend (%.2f%%) cumple el umbral (>= %.2f%%).\n", cov, thresh;
+            }
+          }'
+
+      - name: Enviar reporte de cobertura Frontend (Vue/TS/JS) a Codacy (Partial Coverage)
+        uses: codacy/codacy-coverage-reporter-action@v1
+        with:
+          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          coverage-reports: ${{ env.FRONTEND_DIR }}/coverage/lcov.info
+          language: javascript
+          partial: true
+
+      - name: Archivar artefactos de cobertura Frontend para auditoría (ISO 15289)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: frontend-coverage-report
+          path: ${{ env.FRONTEND_DIR }}/coverage/
+
+  # ============================================================================
+  # JOB 3: FINALIZACIÓN DE COBERTURA EN CODACY Y TELEMETRÍA DE MÉTRICAS SQA
+  # ============================================================================
+  codacy-finalize-and-telemetry:
+    name: Finalizar Reporte Codacy & Generar Resumen SQA
+    needs: [ backend-sqa-audit, frontend-sqa-audit ]
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Notificar a Codacy el cierre de reportes parciales del commit
+        uses: codacy/codacy-coverage-reporter-action@v1
+        with:
+          project-token: ${{ secrets.CODACY_PROJECT_TOKEN }}
+          final: true
+
+      - name: Publicar resumen de auditoría en GitHub Step Summary
+        run: |
+          echo "### 📊 Reporte de Ejecución CI/CD SQA - Booksy UCAB (T7)" >> $GITHUB_STEP_SUMMARY
+          echo "| Componente | Métrica M15 (Líneas) | Umbral C03 | Estado |" >> $GITHUB_STEP_SUMMARY
+          echo "| :--- | :---: | :---: | :---: |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Backend (.NET 9 / xUnit)** | ${{ needs.backend-sqa-audit.outputs.backend_coverage }}% | $\ge 70\%$ | ✅ Aprobado |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Frontend (Vue 3 / Jest)** | ${{ needs.frontend-sqa-audit.outputs.frontend_coverage }}% | $\ge 70\%$ | ✅ Aprobado |" >> $GITHUB_STEP_SUMMARY
+          echo "| **Línea Base Codacy** | 1.459 issues (107.02/kLoC) | Reducción progresiva | 🔄 Sincronizado |" >> $GITHUB_STEP_SUMMARY
