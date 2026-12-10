@@ -1,6 +1,7 @@
 name: SQA Continuous Integration & Coverage Gate (Booksy UCAB - T7)
 
 on:
+  workflow_dispatch:
   push:
     branches: [ main, develop ]
   pull_request:
@@ -24,6 +25,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       backend_coverage: ${{ steps.parse-backend-cov.outputs.line_rate }}
+      backend_covered: ${{ steps.parse-backend-cov.outputs.covered }}
+      backend_total: ${{ steps.parse-backend-cov.outputs.total }}
 
     steps:
       - name: Checkout del código fuente
@@ -68,6 +71,10 @@ jobs:
           LINE_COV=$(grep -oP 'Line coverage:\s*\K[0-9]+(\.[0-9]+)?' ./TestResults/backend/merged/Summary.txt || echo "0")
           echo "Cobertura de Backend detectada: ${LINE_COV}%"
           echo "line_rate=${LINE_COV}" >> $GITHUB_OUTPUT
+          COVERED=$(grep -oP 'Covered lines:\s*\K[0-9]+' ./TestResults/backend/merged/Summary.txt || echo "0")
+          TOTAL=$(grep -oP 'Coverable lines:\s*\K[0-9]+' ./TestResults/backend/merged/Summary.txt || echo "0")
+          echo "covered=${COVERED}" >> $GITHUB_OUTPUT
+          echo "total=${TOTAL}" >> $GITHUB_OUTPUT
 
       - name: Quality Gate - Verificar umbral de cobertura Backend >= 70% (C03 / M15)
         run: |
@@ -105,6 +112,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       frontend_coverage: ${{ steps.parse-frontend-cov.outputs.line_rate }}
+      frontend_covered: ${{ steps.parse-frontend-cov.outputs.covered }}
+      frontend_total: ${{ steps.parse-frontend-cov.outputs.total }}
 
     steps:
       - name: Checkout del código fuente
@@ -144,6 +153,11 @@ jobs:
           ")
           echo "Cobertura de Frontend detectada: ${LINE_COV}%"
           echo "line_rate=${LINE_COV}" >> $GITHUB_OUTPUT
+          node -e "
+            const s = JSON.parse(require('fs').readFileSync('./coverage/coverage-summary.json', 'utf8')).total.lines;
+            console.log('covered=' + s.covered);
+            console.log('total=' + s.total);
+          " >> $GITHUB_OUTPUT
 
           THRESHOLD="${{ env.COVERAGE_THRESHOLD }}"
           awk -v cov="$LINE_COV" -v thresh="$THRESHOLD" 'BEGIN {
@@ -176,19 +190,40 @@ jobs:
   codacy-finalize-and-telemetry:
     name: Finalizar Reporte Codacy & Generar Resumen SQA
     needs: [ backend-sqa-audit, frontend-sqa-audit ]
+    if: always()
     runs-on: ubuntu-latest
 
     steps:
       - name: Notificar a Codacy el cierre de reportes parciales del commit
+        if: needs.backend-sqa-audit.result == 'success' && needs.frontend-sqa-audit.result == 'success'
         env:
           CODACY_PROJECT_TOKEN: ${{ secrets.CODACY_PROJECT_TOKEN }}
         run: bash <(curl -Ls https://coverage.codacy.com/get.sh) final
 
       - name: Publicar resumen de auditoría en GitHub Step Summary
+        env:
+          B_RES: ${{ needs.backend-sqa-audit.result }}
+          F_RES: ${{ needs.frontend-sqa-audit.result }}
+          B_COV: ${{ needs.backend-sqa-audit.outputs.backend_coverage }}
+          B_COVERED: ${{ needs.backend-sqa-audit.outputs.backend_covered }}
+          B_TOTAL: ${{ needs.backend-sqa-audit.outputs.backend_total }}
+          F_COV: ${{ needs.frontend-sqa-audit.outputs.frontend_coverage }}
+          F_COVERED: ${{ needs.frontend-sqa-audit.outputs.frontend_covered }}
+          F_TOTAL: ${{ needs.frontend-sqa-audit.outputs.frontend_total }}
+          THRESHOLD: ${{ env.COVERAGE_THRESHOLD }}
         run: |
-          echo "### 📊 Reporte de Ejecución CI/CD SQA - Booksy UCAB (T7)" >> $GITHUB_STEP_SUMMARY
-          echo "| Componente | Métrica M15 (Líneas) | Umbral C03 | Estado |" >> $GITHUB_STEP_SUMMARY
-          echo "| :--- | :---: | :---: | :---: |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Backend (.NET 9 / xUnit)** | ${{ needs.backend-sqa-audit.outputs.backend_coverage }}% | $\ge 70\%$ | ✅ Aprobado |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Frontend (Vue 3 / Jest)** | ${{ needs.frontend-sqa-audit.outputs.frontend_coverage }}% | $\ge 70\%$ | ✅ Aprobado |" >> $GITHUB_STEP_SUMMARY
-          echo "| **Línea Base Codacy** | 1.459 issues (107.02/kLoC) | Reducción progresiva | 🔄 Sincronizado |" >> $GITHUB_STEP_SUMMARY
+          estado() {
+            if [ "$1" = "success" ]; then echo "✅ Aprobado"; else echo "❌ Rechazado"; fi
+          }
+          {
+            echo "### 📊 Reporte de Ejecución CI/CD SQA - Booksy UCAB (T7)"
+            echo ""
+            echo "Commit: \`${GITHUB_SHA::7}\` · Umbral C03: ${THRESHOLD}%"
+            echo ""
+            echo "| Componente | Líneas cubiertas | Líneas totales | Métrica M15 (cobertura) | Estado |"
+            echo "| :--- | :---: | :---: | :---: | :---: |"
+            echo "| **Backend (.NET 9 / xUnit)** | ${B_COVERED:-0} | ${B_TOTAL:-0} | ${B_COV:-0}% | $(estado "$B_RES") |"
+            echo "| **Frontend (Vue 3 / Jest)** | ${F_COVERED:-0} | ${F_TOTAL:-0} | ${F_COV:-0}% | $(estado "$F_RES") |"
+            echo "| **Línea Base Codacy** | 1.459 issues (107.02/kLoC) | | Reducción progresiva | 🔄 Sincronizado |"
+          } >> $GITHUB_STEP_SUMMARY
+          cat $GITHUB_STEP_SUMMARY
